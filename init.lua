@@ -52,27 +52,30 @@ require("lazy").setup({
   { "williamboman/mason-lspconfig.nvim",
     dependencies = { "williamboman/mason.nvim", "neovim/nvim-lspconfig" },
     config = function()
-      require("mason-lspconfig").setup({
-        -- mason-lspconfig uses lspconfig server names here.
-        ensure_installed = {
-          "ansiblels",
-          "bashls",
-          "clangd",
-          "efm",
-          "eslint",
-          "glsl_analyzer",
-          "gn_language_server",
-          "groovyls",
-          "jdtls",
-          "jsonls",
-          "jsonnet_ls",
-          "ts_ls",
-          "ruff",
-          "rust_analyzer",
-          "starpls",
-          "ty",
-        },
-      })
+      -- mason-lspconfig uses lspconfig server names here.
+      local servers = {
+        "ansiblels",
+        "bashls",
+        "efm",
+        "eslint",
+        "glsl_analyzer",
+        "jdtls",
+        "jsonls",
+        "ts_ls",
+        "ruff",
+        "rust_analyzer",
+        "ty",
+      }
+      -- Mason has no Linux arm64 builds of these (e.g. in the tvsdk-on-mac
+      -- container). There, clangd comes from the OS packages instead.
+      local uname = vim.uv.os_uname()
+      if not (uname.sysname == "Linux" and uname.machine == "aarch64") then
+        vim.list_extend(servers, { "clangd", "gn_language_server", "starpls" })
+      end
+      -- These are built from source on install.
+      if vim.fn.executable("go") == 1 then table.insert(servers, "jsonnet_ls") end
+      if vim.fn.executable("javac") == 1 then table.insert(servers, "groovyls") end
+      require("mason-lspconfig").setup({ ensure_installed = servers })
     end,
   },
   -- mason-tool-installer: auto-install non-LSP tools (linters, formatters)
@@ -234,6 +237,8 @@ require("lazy").setup({
   -- opencode
   {
     "sudo-tee/opencode.nvim",
+    -- Errors on every start where the opencode CLI is not installed.
+    cond = function() return vim.fn.executable("opencode") == 1 end,
     config = function()
       require("opencode").setup({
         preferred_picker = 'fzf', -- 'telescope', 'fzf', 'mini.pick', 'snacks', 'select'
@@ -277,6 +282,9 @@ require("lazy").setup({
       -- 'nvim_mini/mini.nvim',
     },
   },
+}, {
+  -- No plugin here needs luarocks; without this :checkhealth reports it missing.
+  rocks = { enabled = false },
 })
 
 -- LSP/autocomplete
@@ -699,6 +707,8 @@ local blacklist = {  }
 vim.api.nvim_create_autocmd("BufWritePre", {
   pattern = "*",
   callback = function()
+    -- Buffers such as :checkhealth cannot be changed, and :s fails on them.
+    if not vim.bo.modifiable then return end
     local ft = vim.bo.filetype
     local contains = false
     for _, v in ipairs(blacklist) do
