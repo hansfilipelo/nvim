@@ -6,8 +6,8 @@ vim.g.maplocalleader = ","
 -- used for detach/reattach sessions) have no TTY to auto-detect it from and
 -- default to 'dark', which makes the built-in `vim` colorscheme use pure
 -- yellow instead of the light-background brown for LineNr/Statement/etc.
-vim.o.background = 'light'
-vim.cmd('colorscheme vim')
+-- This is done by man_page_helo.lua, which matches the Ghostty theme.
+dofile(vim.fn.stdpath("config") .. "/man_page_helo.lua").setup()
 
 -- Neovim configuration converted from .vimrc
 -- Bootstrap lazy.nvim
@@ -106,7 +106,16 @@ require("lazy").setup({
     opts = {
       input = {},
       picker = { ui_select = false },
+      -- View images (Kitty graphics protocol, e.g. Ghostty). Needs ImageMagick
+      -- for anything but PNG, and 'termguicolors'.
+      image = {},
     },
+    init = function()
+      -- Send image data through the terminal rather than as a file path, since
+      -- the terminal is normally on another machine (SSH, container). Set
+      -- explicitly, as a detached server may lack the SSH_* variables.
+      if vim.fn.has("linux") == 1 then vim.env.SNACKS_SSH = "1" end
+    end,
   },
 
   -- Treesitter for some syntax highlighting where LSPs don't support it
@@ -623,10 +632,8 @@ vim.opt.completeopt = "menuone,noinsert,popup"
 
 -- Syntax highlighting
 vim.cmd('syntax on')
--- Keep termguicolors off so nvim uses the terminal's ANSI palette (defined in
--- the Ghostty theme) instead of the colorscheme's hardcoded GUI hex colors.
--- This way color/contrast tweaks only need to happen in one place.
-vim.opt.termguicolors = false
+-- 'termguicolors' is turned on by man_page_helo.lua. Images in snacks.nvim need
+-- it. Color/contrast tweaks must be made both there and in the Ghostty theme.
 vim.opt.conceallevel = 0
 
 -- Numbered lines and highlight searches
