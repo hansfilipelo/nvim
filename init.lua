@@ -803,7 +803,7 @@ vim.api.nvim_create_autocmd("FocusGained", {
 })
 
 -- Rendered markdown preview in a side pane (:MarkdownPreview). Needs pandoc,
--- Chrome/Chromium and poppler; only checked when the preview is opened.
+-- typst and poppler; only checked when the preview is opened.
 local md_preview = dofile(vim.fn.stdpath("config") .. "/md_preview.lua")
 vim.api.nvim_create_autocmd('FileType', {
   pattern = 'markdown',

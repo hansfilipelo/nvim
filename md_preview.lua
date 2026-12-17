@@ -1,83 +1,230 @@
 -- Markdown preview as real rendered pages in a side pane:
---   buffer -> pandoc (HTML) -> headless Chrome (PDF) -> pdftoppm (PNG) -> snacks.image
--- The source buffer is never touched. The document is printed as one tall page and
+--   buffer -> pandoc (Typst) -> typst (PDF) -> pdftoppm (PNG) -> snacks.image
+-- The source buffer is never touched. The document is typeset as one tall page and
 -- cut into pane-sized images at exact pixel rows. These are stacked in a buffer of
 -- empty lines, so it looks continuous and scrolls like any other window.
 local M = {}
 
-local PAGE_WIDTH = 800   -- CSS px. Lower = larger text in the preview.
+local PAGE_WIDTH = 800   -- Points, where one image pixel is one point. Lower = larger text in the preview.
 local DEBOUNCE_MS = 400
 local WORKERS = math.min(8, vim.uv.available_parallelism()) -- parallel pdftoppm processes
 local group = vim.api.nvim_create_augroup("md_preview", { clear = true })
 local state = nil        -- only one preview at a time
 
--- Renamed in Neovim 0.14.
-local from_fname = type(vim.uri) == "table" and vim.uri.from_fname or vim.uri_from_fname
+-- Typst code before the document. PAGE_WIDTH is filled in by render().
+local PREAMBLE = [==[
+#set page(width: PAGE_WIDTHpt, height: auto, margin: (x: 32pt, y: 24pt), fill: white)
+// Not Helvetica Neue, which gets far too small superscripts.
+#set text(size: 16pt, fill: rgb("#1f2328"),
+  font: ("Helvetica", "Noto Sans", "Liberation Sans", "DejaVu Sans"))
+#set par(leading: 0.7em, spacing: 1.1em)
+#set smartquote(enabled: false)
+#let border = rgb("#d1d9e0")
+#let shade = rgb("#f6f8fa")
 
-local CSS = [[
-* { break-before: auto !important; break-after: auto !important; break-inside: auto !important; }
-html { -webkit-print-color-adjust: exact; }
-body { font: 16px/1.5 -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
-  color: #1f2328; box-sizing: border-box; width: %dpx; max-width: none;
-  margin: 0; padding: 24px 32px; display: flow-root; }
-h1, h2 { border-bottom: 1px solid #d1d9e0; padding-bottom: .3em; }
-h1, h2, h3, h4 { line-height: 1.25; margin: 1.2em 0 .6em; }
-a { color: #0969da; text-decoration: none; }
-code { font: 85%% ui-monospace, "DejaVu Sans Mono", monospace; background: #eff1f3;
-  padding: .2em .4em; border-radius: 6px; }
-pre { background: #f6f8fa !important; padding: 16px !important; border-radius: 6px; white-space: pre-wrap; }
-pre code { background: none; padding: 0; }
-pre > code.sourceCode > span { padding-left: 0 !important; text-indent: 0 !important; }
-li.task { list-style: none; margin-left: -1.2em; }
-li.task > div:first-of-type { display: inline; }
-table { border-collapse: collapse; margin: 1em 0; }
-th, td { border: 1px solid #d1d9e0; padding: 6px 13px; }
-tr:nth-child(even) td { background: #f6f8fa; }
-blockquote { color: #59636e; border-left: .25em solid #d1d9e0; margin: 1em 0; padding: 0 1em; }
-img { max-width: 100%%; }
-.md-line { position: absolute; font-size: 1px; color: transparent; }
-]]
+#show heading: set block(above: 1.4em, below: 0.9em)
+#show heading.where(level: 1): set text(size: 1.4em)
+#show heading.where(level: 2): set text(size: 1.2em)
+#let underlined(it) = block(width: 100%, stroke: (bottom: 1pt + border), inset: (bottom: 0.4em), it.body)
+#show heading.where(level: 1): underlined
+#show heading.where(level: 2): underlined
 
--- Puts an invisible "@@<source line>@@" in each block, so that pdftotext can
--- tell where a source line ended up.
-local JS = [[
-// pandoc writes task list boxes as plain characters before the item's block.
-for (const li of document.querySelectorAll('li')) {
-  if (/^\s*[\u2610\u2612]/.test(li.firstChild?.nodeValue ?? '')) li.classList.add('task');
-}
-function mark(target, pos) {
-  const m = pos.match(/(\d+):\d+-/);
-  if (!m) return;
-  const s = document.createElement('span');
-  s.className = 'md-line'; s.textContent = '@@' + m[1] + '@@';
-  target.prepend(s);
-}
-for (const e of document.querySelectorAll('[data-pos]')) {
-  if (e.tagName === 'TABLE') continue; // marked by row, below
-  if (e.tagName !== 'DIV' && getComputedStyle(e).display === 'inline') continue;
-  mark(e.querySelector('h1,h2,h3,h4,h5,h6,p,li,pre,td,th') || e, e.dataset.pos);
-}
-for (const tr of document.querySelectorAll('tr')) {
-  const e = tr.querySelector('[data-pos]');
-  if (e) mark(tr.cells[0], e.dataset.pos);
-}
-// One page for the whole document, rounded up to a whole number of slices. The
-// few extra pixels make sure that rounding never spills over to a second page.
-addEventListener('load', () => {
-  const slice = SLICE_HEIGHT;
-  const height = Math.ceil((document.body.getBoundingClientRect().height + 4) / slice) * slice;
-  const style = document.createElement('style');
-  style.textContent = `@page { size: PAGE_WIDTHpx ${height}px; margin: 0; }`;
-  document.head.append(style);
-});
-]]
+#show raw: set text(font: ("Menlo", "DejaVu Sans Mono"), size: 13.6pt)
+#show raw.where(block: false): it => box(fill: rgb("#eff1f3"), inset: (x: 0.3em), outset: (y: 0.3em), radius: 4pt, it)
+#show raw.where(block: true): it => block(width: 100%, fill: shade, inset: 16pt, radius: 6pt, it)
 
-local function find_chrome()
-  for _, name in ipairs({ "google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" }) do
-    if vim.fn.executable(name) == 1 then return name end
-  end
+#set table(inset: (x: 13pt, y: 8pt), stroke: 1pt + border,
+  fill: (_, y) => if y > 0 and calc.even(y) { shade })
+#set table.hline(stroke: 1pt + border)
+#show table.cell.where(y: 0): strong
+#show table: it => block(width: 100%, align(left, it))
+#show quote.where(block: true): it => block(width: 100%, stroke: (left: 4pt + border),
+  inset: (left: 16pt, y: 4pt), text(fill: rgb("#59636e"), it.body))
+
+// Names that pandoc uses for "---", depending on its version.
+#let divider() = line(length: 100%, stroke: 2pt + border)
+#let horizontalrule = divider()
+#let horizontalRule = divider()
+
+// An invisible "@@<source line>@@", so that pdftotext can tell where a source
+// line ended up.
+#let mdline(n) = box(width: 0pt, height: 0pt, place(top + left, dy: -0.8em,
+  text(size: 1pt, fill: rgb(0, 0, 0, 0), font: "DejaVu Sans Mono", weight: "regular", "@@" + str(n) + "@@")))
+#let mdlink(it) = text(fill: rgb("#0969da"), it)
+#let mdtask(done) = box(width: 0.8em, height: 0.8em, baseline: 0.05em, radius: 2pt,
+  stroke: 1pt + if done { rgb("#0969da") } else { rgb("#818b98") },
+  fill: if done { rgb("#0969da") },
+  if done { place(curve(stroke: 1.5pt + white, curve.move((0.17em, 0.42em)),
+    curve.line((0.34em, 0.58em)), curve.line((0.64em, 0.22em)))) })
+#let mdbullets = ([•], [◦], [▪])
+#set list(marker: mdbullets)
+
+]==]
+
+-- Typst code after the document. Pads the page to a whole number of slices.
+local POSTAMBLE = [==[
+
+#context {
+  let slice = SLICE_HEIGHTpt
+  let y = here().position().y + 24pt
+  block(above: 0pt, below: 0pt, height: calc.ceil(y / slice) * slice - y)
+}
+]==]
+
+-- Pandoc filter, runs in the directory of the document.
+local FILTER = [==[
+local function typst(code) return pandoc.RawInline("typst", code) end
+
+-- Marks the first element of each source line.
+local seen = {}
+local function mark(el)
+  local line = (el.attributes["data-pos"] or ""):match("(%d+):%d+%-")
+  if not line or seen[line] then return end
+  seen[line] = true
+  return typst("#mdline(" .. line .. ");")
 end
+
+-- Typst has no HTML support, but pandoc can convert the simple parts.
+local html = {
+  RawBlock = function(el)
+    if el.format ~= "html" then return end
+    -- Plain text would run into the next paragraph.
+    return pandoc.read(el.text, "html").blocks:map(function(b)
+      return b.t == "Plain" and pandoc.Para(b.content) or b
+    end)
+  end,
+  RawInline = function(el)
+    if el.format ~= "html" then return end
+    if el.text:match("^<[bB][rR]%W") then return pandoc.LineBreak() end
+    if el.text:match("^<[iI][mM][gG]%W") then
+      return pandoc.utils.blocks_to_inlines(pandoc.read(el.text, "html").blocks)
+    end
+  end,
+}
+
+-- Footnotes go last in the document rather than at the bottom of the page.
+local notes = {}
+local footnotes = {
+  Note = function(el)
+    table.insert(notes, el.content)
+    return pandoc.Superscript(tostring(#notes))
+  end,
+  Pandoc = function(doc)
+    if #notes == 0 then return end
+    doc.blocks:insert(pandoc.HorizontalRule())
+    doc.blocks:insert(pandoc.OrderedList(notes))
+    return doc
+  end,
+}
+
+local formats = { png = true, jpg = true, jpeg = true, gif = true, svg = true, webp = true }
+
+-- A path that typst can load, or nil. It gives up on the document otherwise.
+local function image_path(src)
+  if src:match("^%a[%w+.-]+:") then return end
+  src = src:gsub("[?#].*$", ""):gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
+  if not formats[(src:match("%.(%w+)$") or ""):lower()] then return end
+  if src:sub(1, 1) ~= "/" then src = pandoc.system.get_working_directory() .. "/" .. src end
+  local fd = io.open(src, "rb")
+  if fd then fd:close(); return src end
+end
+
+local TASKS = { ["\u{2610}"] = "false", ["\u{2612}"] = "true" }
+
+-- Replaces the check box character that starts a task list item.
+local function task(item)
+  local first = item[1]
+  if first and first.t == "Div" then return task(first.content) end
+  if not first or (first.t ~= "Plain" and first.t ~= "Para") then return false end
+  local inlines = first.content
+  local el = inlines[1]
+  local done = el and TASKS[pandoc.utils.stringify(el)]
+  if not done then return false end
+  inlines[1] = typst("#mdtask(" .. done .. ");")
+  first.content = inlines
+  item[1] = first
+  return true
+end
+
+local convert = {
+  traverse = "topdown",
+  Div = function(el)
+    -- Alerts, "> [!NOTE]".
+    local title = el.content[1]
+    if title and title.t == "Div" and title.classes:includes("title") then
+      title = pandoc.Para(pandoc.Strong(pandoc.utils.blocks_to_inlines(title.content)))
+      el.content[1] = title
+      return pandoc.BlockQuote(el.content)
+    end
+    return el.content
+  end,
+  Span = function(el)
+    local m = mark(el)
+    if m then el.content:insert(1, m) end
+    return el.content
+  end,
+  Code = function(el)
+    local m = mark(el)
+    el = pandoc.Code(el.text)
+    return m and { m, el } or el, false
+  end,
+  CodeBlock = function(el)
+    local m = mark(el)
+    el.attributes["data-pos"] = nil
+    if m then return { pandoc.RawBlock("typst", "#place(" .. m.text:sub(2, -2) .. ")"), el }, false end
+  end,
+  Header = function(el) el.attr = pandoc.Attr(); return el end,
+  -- Links cannot be clicked in an image, and typst rejects unknown targets.
+  Link = function(el)
+    el.content:insert(1, typst("#mdlink["))
+    el.content:insert(typst("];"))
+    return el.content
+  end,
+  Image = function(el)
+    local path = image_path(el.src)
+    if path then
+      el.src = path
+      return el, false
+    end
+    local alt = pandoc.utils.stringify(el.caption)
+    return pandoc.Emph({ pandoc.Str("[image: " .. (alt ~= "" and alt or el.src) .. "]") }), false
+  end,
+  Figure = function(el) return el.content end,
+}
+
+local tasks = {
+  BulletList = function(el)
+    local items, all = el.content, true
+    for i, item in ipairs(items) do
+      all = task(item) and all
+      items[i] = item
+    end
+    if not all then el.content = items; return el end
+    for _, item in ipairs(items) do item:insert(1, pandoc.RawBlock("typst", "#set list(marker: mdbullets)")) end
+    el.content = items
+    return { pandoc.RawBlock("typst", "#[\n#set list(marker: none, body-indent: 0pt)"), el, pandoc.RawBlock("typst", "]") }
+  end,
+}
+
+-- sourcepos splits text such as "//", which pandoc then fails to escape, and
+-- typst takes it for a comment.
+local merge = {
+  Inlines = function(list)
+    local out = pandoc.Inlines({})
+    for _, el in ipairs(list) do
+      local last = out[#out]
+      if el.t == "Str" and last and last.t == "Str" then
+        out[#out] = pandoc.Str(last.text .. el.text)
+      else
+        out:insert(el)
+      end
+    end
+    return out
+  end,
+}
+
+return { html, footnotes, tasks, convert, merge }
+]==]
 
 local function write(path, text)
   local fd = assert(io.open(path, "wb")); fd:write(text); fd:close()
@@ -248,12 +395,15 @@ local function finish(s, err)
   if s.dirty then render(s) end
 end
 
--- Runs cmds in sequence; done(err, outputs) is called on the main loop.
+-- Runs cmds in sequence. stdin may be a function of the outputs so far.
+-- done(err, outputs) is called on the main loop.
 local function run(cmds, done, i, outputs)
   i, outputs = i or 1, outputs or {}
   if i > #cmds then return done(nil, outputs) end
   local c = cmds[i]
-  vim.system(c.cmd, { stdin = c.stdin, cwd = c.cwd, timeout = 20000 }, vim.schedule_wrap(function(r)
+  local stdin = c.stdin
+  if type(stdin) == "function" then stdin = stdin(outputs) end
+  vim.system(c.cmd, { stdin = stdin, cwd = c.cwd, timeout = 20000 }, vim.schedule_wrap(function(r)
     if r.code ~= 0 then return done(c.cmd[1] .. " failed: " .. (r.stderr or ""), outputs) end
     outputs[i] = r.stdout or ""
     run(cmds, done, i + 1, outputs)
@@ -293,23 +443,19 @@ render = function(s)
   local cols, rows = pane_cells(s.win)
   local cell_w, cell_h = cell_size()
   local w, h = math.floor(cols * cell_w), math.floor(rows * cell_h)
-  -- Scripts in the document itself are blocked, only ours has the nonce.
-  local nonce = vim.fn.sha256(tostring(vim.uv.hrtime()) .. s.dir)
   local dir = vim.fs.dirname(s.name)
-  write(s.dir .. "/head.html", table.concat({
-    ([[<meta http-equiv="Content-Security-Policy" content="script-src 'nonce-%s'">]]):format(nonce),
-    ('<base href="%s/">'):format(from_fname(dir)),
-    "<style>", CSS:format(PAGE_WIDTH), "</style>" }, "\n"))
-  local js = JS:gsub("SLICE_HEIGHT", ("%.4f"):format(PAGE_WIDTH * h / w)):gsub("PAGE_WIDTH", PAGE_WIDTH)
-  write(s.dir .. "/tail.html", ('<script nonce="%s">%s</script>'):format(nonce, js))
-  local html, pdf = s.dir .. "/out.html", s.dir .. "/out.pdf"
+  local filter, pdf = s.dir .. "/filter.lua", s.dir .. "/out.pdf"
+  write(filter, FILTER)
+  local before = PREAMBLE:gsub("PAGE_WIDTH", PAGE_WIDTH)
+  local after = POSTAMBLE:gsub("SLICE_HEIGHT", ("%.4f"):format(PAGE_WIDTH * h / w))
   local text = table.concat(vim.api.nvim_buf_get_lines(s.src, 0, -1, false), "\n") .. "\n"
   run({
-    { cmd = { "pandoc", "-f", "gfm+sourcepos", "-t", "html", "-s", "--metadata", "pagetitle=preview",
-      "-V", "document-css=false", "-H", s.dir .. "/head.html", "-A", s.dir .. "/tail.html", "-o", html },
+    -- One pixel is one point, see PAGE_WIDTH.
+    { cmd = { "pandoc", "-f", "gfm+sourcepos", "-t", "typst", "--dpi=72", "--wrap=none", "--lua-filter", filter },
       stdin = text, cwd = dir },
-    { cmd = { s.chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-pdf-header-footer",
-      "--user-data-dir=" .. s.dir .. "/chrome", "--print-to-pdf=" .. pdf, from_fname(html) } },
+    -- Images have absolute paths, which typst takes as relative to the root.
+    { cmd = { "typst", "compile", "--diagnostic-format", "short", "--root", "/", "-", pdf },
+      stdin = function(outputs) return before .. outputs[1] .. after end },
     { cmd = { "pdftotext", "-bbox", pdf, "-" } },
   }, function(err, out)
     if state ~= s then return end
@@ -352,14 +498,12 @@ function M.close()
   s.timer:stop(); s.timer:close()
   for _, page in ipairs(s.placed) do close_page(page) end
   if vim.api.nvim_buf_is_valid(s.buf) then vim.api.nvim_buf_delete(s.buf, { force = true }) end
-  -- snacks may still be loading the images. Neovim removes those on exit, as they
-  -- are in its temp directory.
-  vim.fn.delete(s.dir .. "/chrome", "rf")
+  -- The images are left, as snacks may still be loading them. Neovim removes its
+  -- temp directory on exit.
 end
 
 function M.open()
-  local chrome = find_chrome()
-  for name, ok in pairs({ ["Chrome/Chromium"] = chrome ~= nil, pandoc = vim.fn.executable("pandoc") == 1,
+  for name, ok in pairs({ typst = vim.fn.executable("typst") == 1, pandoc = vim.fn.executable("pandoc") == 1,
     ["pdftoppm (poppler)"] = vim.fn.executable("pdftoppm") == 1 }) do
     if not ok then return vim.notify("md_preview: missing " .. name, vim.log.levels.ERROR) end
   end
@@ -371,7 +515,7 @@ function M.open()
   vim.bo[buf].bufhidden = "wipe"
   local dir = vim.fn.tempname()
   vim.fn.mkdir(dir, "p", tonumber("700", 8))
-  local s = { src = src, name = name, buf = buf, win = win, dir = dir, chrome = chrome,
+  local s = { src = src, name = name, buf = buf, win = win, dir = dir,
     placed = {}, marks = {}, timer = vim.uv.new_timer() }
   state = s
   vim.wo[win].winbar = " rendering…"
