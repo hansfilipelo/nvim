@@ -341,7 +341,7 @@ local capabilities = require('cmp_nvim_lsp').default_capabilities()
 
 vim.lsp.config('clangd', {
   capabilities = capabilities,
-  cmd = { 'clangd', '--background-index', '--clang-tidy' },
+  cmd = { 'clangd', '--background-index', '--clang-tidy', '--limit-results=500' },
   on_init = function(client)
     -- Disable semantic tokens to prevent clangd from incorrectly highlighting
     -- the whole file as a comment when a completion is cancelled.
@@ -748,7 +748,7 @@ vim.keymap.set({'n', 'i'}, '<C-p>', '<Cmd>FzfLua global<CR>')
 vim.keymap.set({'n', 'i', 'v'}, '<C-g>', '<Cmd>FzfLua live_grep<CR>')
 vim.keymap.set({'n', 'i', 'v'}, '<C-h>', '<Cmd>FzfLua history<CR>')
 vim.keymap.set({'n', 'i', 'v'}, '<C-t>', '<Cmd>FzfLua tabs<CR>')
-vim.keymap.set({'n', 'i', 'v'}, '<C-b>', '<Cmd>FzfLua lsp_workspace_symbols<CR>')
+vim.keymap.set({'n', 'i', 'v'}, '<C-b>', '<Cmd>FzfLua lsp_live_workspace_symbols<CR>')
 
 -- Syntax highlighting for specific file types
 vim.api.nvim_create_autocmd('FileType', {
