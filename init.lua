@@ -108,7 +108,14 @@ require("lazy").setup({
       picker = { ui_select = false },
       -- View images (Kitty graphics protocol, e.g. Ghostty). Needs ImageMagick
       -- for anything but PNG, and 'termguicolors'.
-      image = {},
+      image = {
+        convert = {
+          magick = {
+            -- As the default, but rotate photos per their EXIF Orientation.
+            default = { "{src}[0]", "-auto-orient", "-scale", "1920x1080>" },
+          },
+        },
+      },
     },
     init = function()
       -- Send image data through the terminal rather than as a file path, since
